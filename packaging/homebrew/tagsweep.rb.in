@@ -1,0 +1,47 @@
+# Template rendered by .github/workflows/release.yml and pushed to
+# pie-ai/homebrew-tagsweep. Do not edit the copy in the tap by hand.
+class Tagsweep < Formula
+  desc "Delete old tags from a self-hosted Docker registry"
+  homepage "https://github.com/pie-ai/tagsweep"
+  version "@VERSION@"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  on_macos do
+    on_arm do
+      url "https://github.com/pie-ai/tagsweep/releases/download/v#{version}/tagsweep-aarch64-apple-darwin.tar.gz"
+      sha256 "@MACOS_ARM_SHA@"
+    end
+    on_intel do
+      url "https://github.com/pie-ai/tagsweep/releases/download/v#{version}/tagsweep-x86_64-apple-darwin.tar.gz"
+      sha256 "@MACOS_X86_SHA@"
+    end
+  end
+
+  # Homebrew on Linux: the same statically linked musl binaries the Debian
+  # packages carry.
+  on_linux do
+    on_arm do
+      url "https://github.com/pie-ai/tagsweep/releases/download/v#{version}/tagsweep-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "@LINUX_ARM_SHA@"
+    end
+    on_intel do
+      url "https://github.com/pie-ai/tagsweep/releases/download/v#{version}/tagsweep-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "@LINUX_X86_SHA@"
+    end
+  end
+
+  def install
+    bin.install "tagsweep"
+    man1.install "tagsweep.1"
+    bash_completion.install "tagsweep.bash" => "tagsweep"
+    zsh_completion.install "_tagsweep"
+    fish_completion.install "tagsweep.fish"
+    doc.install "README.md", "CHANGELOG.md"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/tagsweep --version")
+    # Missing rule: a usage error, exit code 2.
+    shell_output("#{bin}/tagsweep localhost:5000/app 2>&1", 2)
+  end
+end

@@ -1,0 +1,7 @@
+[tagsweep]
+name=tagsweep
+baseurl=https://pie-ai.github.io/tagsweep/rpm
+enabled=1
+gpgcheck=0
+repo_gpgcheck=1
+gpgkey=https://pie-ai.github.io/tagsweep/key.gpg

@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --check
+
+      - run: cargo clippy --all-targets -- -D warnings
+
+      # The integration tests start registry:3 through testcontainers. macOS
+      # runners have no Docker, so there only the unit tests run.
+      - name: cargo test
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then export TAGSWEEP_SKIP_DOCKER_TESTS=1; fi
+          cargo test
+
+  # The published Linux binaries are statically linked against musl; this runs
+  # the full suite, registry tests included, against that target.
+  test-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl
+
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Test against musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo test --target x86_64-unknown-linux-musl
+
+  # Real docker build/push, tagsweep and contrib/gc.sh against a compose
+  # registry.
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ./e2e/run.sh
+
+  no-leaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check for ticket-shaped ids and absolute home paths
+        run: |
+          paths="src tests e2e contrib README.md Cargo.toml build.rs"
+          if grep -rnE '\b[A-Z]{2,6}-[0-9]{4,}\b|/Users/[a-z]' $paths; then
+            echo "::error::ticket-shaped identifier or absolute home path found"
+            exit 1
+          fi

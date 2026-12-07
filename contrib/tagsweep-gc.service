@@ -1,0 +1,11 @@
+# Runs contrib/gc.sh against the registry compose project in
+# WorkingDirectory. Install gc.sh as /usr/local/bin/tagsweep-gc.
+[Unit]
+Description=Garbage-collect the Docker registry
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/registry
+ExecStart=/usr/local/bin/tagsweep-gc registry

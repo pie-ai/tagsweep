@@ -1,0 +1,11 @@
+# Weekly, at night: the registry is unavailable for the few seconds the
+# collection takes.
+[Unit]
+Description=Weekly Docker registry garbage collection
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

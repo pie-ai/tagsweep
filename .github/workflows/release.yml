@@ -1,0 +1,429 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # The apt/dnf repository is derived entirely from the releases, so it can be
+  # rebuilt at any time without cutting a new version.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Without this the .deb, the formula and the image would carry a different
+  # version than the release they belong to.
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tag must match the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          echo "tag=$tag  Cargo.toml=$crate"
+          [ "$tag" = "$crate" ] || {
+            echo "::error::tag v$tag does not match Cargo.toml version $crate"
+            exit 1
+          }
+
+  build:
+    needs: check-version
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            deb: true
+            rpm: x86_64
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            deb: true
+            rpm: aarch64
+          # 32-bit Raspberry Pi and Debian armhf. Built with `cross`: ring needs
+          # a musl C cross-toolchain, and Ubuntu ships none.
+          - target: armv7-unknown-linux-musleabihf
+            os: ubuntu-latest
+            deb: true
+            cross: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install musl toolchain
+        if: contains(matrix.target, 'musl') && !matrix.cross
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install cross
+        if: matrix.cross
+        run: cargo install cross --locked
+
+      - name: Build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release --target ${{ matrix.target }}
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
+
+      - name: Verify the binary is self-contained
+        if: contains(matrix.target, 'musl')
+        run: |
+          file target/${{ matrix.target }}/release/tagsweep | tee /tmp/file.txt
+          grep -q 'statically linked' /tmp/file.txt || {
+            echo "::error::binary is not statically linked"
+            exit 1
+          }
+
+      - name: Smoke test
+        if: ${{ !matrix.cross }}
+        run: target/${{ matrix.target }}/release/tagsweep --version
+
+      - name: Confirm the cross-built architecture
+        if: matrix.cross
+        run: |
+          file target/${{ matrix.target }}/release/tagsweep | tee /tmp/arch.txt
+          grep -q 'ARM' /tmp/arch.txt || {
+            echo "::error::cross-built binary is not an ARM executable"
+            exit 1
+          }
+
+      - name: Package tarball
+        run: |
+          staging="tagsweep-${{ matrix.target }}"
+          mkdir -p "$staging"
+          cp "target/${{ matrix.target }}/release/tagsweep" "$staging/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$staging/"
+          cp man/tagsweep.1 "$staging/"
+          cp completions/tagsweep.bash completions/_tagsweep completions/tagsweep.fish "$staging/"
+          tar czf "$staging.tar.gz" "$staging"
+          shasum -a 256 "$staging.tar.gz" | tee "$staging.tar.gz.sha256"
+
+      - name: Build .deb
+        if: matrix.deb
+        run: |
+          cargo install cargo-deb --locked
+          # --no-build reuses the binary built above; --no-strip because
+          # [profile.release] strip = true already did it.
+          cargo deb --target ${{ matrix.target }} --no-build --no-strip --output .
+          dpkg-deb -I ./*.deb
+
+      - name: Build .rpm
+        if: matrix.rpm
+        run: |
+          cargo install cargo-generate-rpm --locked
+          cargo generate-rpm --target ${{ matrix.target }} --arch ${{ matrix.rpm }} \
+            --output "tagsweep-${{ matrix.rpm }}.rpm"
+
+      - name: Confirm the right binary went into the .rpm
+        if: matrix.rpm
+        run: |
+          mkdir -p rpmcheck && cd rpmcheck
+          rpm2cpio ../tagsweep-${{ matrix.rpm }}.rpm | cpio -idm --quiet
+          file usr/bin/tagsweep | tee /tmp/rpmarch.txt
+          grep -q 'statically linked' /tmp/rpmarch.txt
+          case "${{ matrix.rpm }}" in
+            x86_64)  grep -q 'x86-64' /tmp/rpmarch.txt ;;
+            aarch64) grep -q 'ARM aarch64' /tmp/rpmarch.txt ;;
+          esac
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            *.tar.gz
+            *.tar.gz.sha256
+            *.deb
+            *.rpm
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Collect checksums
+        working-directory: artifacts
+        run: |
+          shasum -a 256 ./*.tar.gz ./*.deb ./*.rpm > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Anything that is not a plain vX.Y.Z tag, and v0.0.1, is published
+          # as a pre-release.
+          prerelease=""
+          case "${GITHUB_REF_NAME}" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) prerelease="--prerelease" ;;
+          esac
+          [ "${GITHUB_REF_NAME}" = "v0.0.1" ] && prerelease="--prerelease"
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            $prerelease \
+            artifacts/*
+
+  # Multi-arch image from the very binaries that went into the release, so the
+  # image cannot differ from the tarballs.
+  container:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Arrange binaries by Docker platform
+        run: |
+          for pair in amd64:x86_64-unknown-linux-musl \
+                      arm64:aarch64-unknown-linux-musl \
+                      armv7:armv7-unknown-linux-musleabihf; do
+            dir="dist/${pair%%:*}"; target="${pair#*:}"
+            mkdir -p "$dir"
+            tar xzf "artifacts/tagsweep-$target.tar.gz" -C "$dir" --strip-components=1 \
+              "tagsweep-$target/tagsweep"
+          done
+          file dist/*/tagsweep
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${GITHUB_REF_NAME#v}"
+          tags="-t $image:$version"
+          # `latest` only for plain releases, never for pre-releases.
+          case "${GITHUB_REF_NAME}" in
+            v0.0.1) ;;
+            v[0-9]*.[0-9]*.[0-9]*) tags="$tags -t $image:latest" ;;
+          esac
+          docker buildx build --push \
+            --platform linux/amd64,linux/arm64,linux/arm/v7 \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=$version" \
+            $tags .
+
+  apt:
+    needs: release
+    # Also runnable on its own: the repository is a projection of the releases.
+    if: always() && (needs.release.result == 'success' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    # The job that touches the signing key carries the approval gate. Same
+    # signing subkey as pie-ai/unpushed.
+    environment: apt-signing
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install tooling
+        run: sudo apt-get update && sudo apt-get install -y apt-utils createrepo-c rpm
+
+      - name: Collect every package from every release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p site/pool/main/t/tagsweep site/rpm
+          for tag in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
+                        --json tagName --jq '.[].tagName'); do
+            echo "::group::$tag"
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+               --pattern '*.deb' --dir site/pool/main/t/tagsweep --clobber || \
+               echo "no .deb in $tag"
+            # The .rpm file names carry no version, so each release needs its
+            # own directory or they would overwrite one another.
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+               --pattern '*.rpm' --dir "site/rpm/$tag" --clobber 2>/dev/null || \
+               echo "no .rpm in $tag"
+            echo "::endgroup::"
+          done
+          ls -la site/pool/main/t/tagsweep
+
+      - name: Build indices
+        working-directory: site
+        run: |
+          # Derived from what is in the pool rather than hard-coded, so a new
+          # architecture cannot silently miss the index.
+          arches=$(ls pool/main/t/tagsweep/*.deb \
+                   | sed -E 's/.*_([a-z0-9-]+)\.deb$/\1/' | sort -u)
+          echo "architectures in pool: $arches"
+          [ -n "$arches" ] || { echo "::error::no packages in pool"; exit 1; }
+
+          for arch in $arches; do
+            mkdir -p "dists/stable/main/binary-$arch"
+            apt-ftparchive --arch "$arch" packages pool \
+              > "dists/stable/main/binary-$arch/Packages"
+            gzip -9kf "dists/stable/main/binary-$arch/Packages"
+            grep -q '^Package:' "dists/stable/main/binary-$arch/Packages" || {
+              echo "::error::no entries indexed for $arch"
+              exit 1
+            }
+          done
+
+          apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin=tagsweep \
+            -o APT::FTPArchive::Release::Label=tagsweep \
+            -o APT::FTPArchive::Release::Suite=stable \
+            -o APT::FTPArchive::Release::Codename=stable \
+            -o APT::FTPArchive::Release::Components=main \
+            -o APT::FTPArchive::Release::Architectures="$(echo $arches | tr '\n' ' ')" \
+            release dists/stable > dists/stable/Release
+
+      - name: Build the rpm index
+        working-directory: site
+        run: |
+          mkdir -p rpm-flat
+          find rpm -name '*.rpm' -exec sh -c '
+            for f; do
+              v=$(rpm -qp --qf "%{VERSION}-%{RELEASE}.%{ARCH}" "$f" 2>/dev/null)
+              cp "$f" "rpm-flat/tagsweep-$v.rpm"
+            done' sh {} +
+          rm -rf rpm && mv rpm-flat rpm
+          ls -la rpm
+          createrepo_c rpm
+
+      - name: Sign
+        working-directory: site
+        env:
+          APT_GPG_SUBKEY: ${{ secrets.APT_GPG_SUBKEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          echo "$APT_GPG_SUBKEY" | gpg --batch --import
+          key="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/{print $5; exit}')"
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE" \
+              --local-user "$key" --clearsign -o dists/stable/InRelease dists/stable/Release
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE" \
+              --local-user "$key" -abs -o dists/stable/Release.gpg dists/stable/Release
+          # dnf verifies repomd.xml the same way apt verifies Release.
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE" \
+              --local-user "$key" --detach-sign --armor rpm/repodata/repomd.xml
+          gpg --armor --export "$key" > key.gpg
+          gpg --batch --yes --delete-secret-keys "$key" || true
+
+      - name: Landing page and dnf repo file
+        run: |
+          cp packaging/pages/index.html site/index.html
+          cp packaging/rpm/tagsweep.repo site/tagsweep.repo
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  pages:
+    needs: apt
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      # Safe only because the whole site is regenerated from the releases on
+      # every run.
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  crates:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # Publishing is irreversible, so the packaged crate is built from its own
+      # tarball first. This also catches a build script writing outside OUT_DIR.
+      - run: cargo package
+
+      - run: cargo publish --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  homebrew:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Fetch checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Homebrew on Linux uses the same statically linked musl tarballs.
+          gh release download "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" \
+             --pattern '*apple-darwin.tar.gz' --pattern '*linux-musl.tar.gz' --dir dl
+          sha() { shasum -a 256 "dl/tagsweep-$1.tar.gz" | cut -d' ' -f1; }
+          {
+            echo "MACOS_ARM_SHA=$(sha aarch64-apple-darwin)"
+            echo "MACOS_X86_SHA=$(sha x86_64-apple-darwin)"
+            echo "LINUX_ARM_SHA=$(sha aarch64-unknown-linux-musl)"
+            echo "LINUX_X86_SHA=$(sha x86_64-unknown-linux-musl)"
+          } >> "$GITHUB_ENV"
+
+      - name: Render formula
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sed -e "s/@VERSION@/$version/g" \
+              -e "s/@MACOS_ARM_SHA@/$MACOS_ARM_SHA/g" \
+              -e "s/@MACOS_X86_SHA@/$MACOS_X86_SHA/g" \
+              -e "s/@LINUX_ARM_SHA@/$LINUX_ARM_SHA/g" \
+              -e "s/@LINUX_X86_SHA@/$LINUX_X86_SHA/g" \
+              packaging/homebrew/tagsweep.rb.in > tagsweep.rb
+          cat tagsweep.rb
+          # A placeholder left behind means a tarball was missing.
+          ! grep -q '@[A-Z_]*@' tagsweep.rb
+
+      - name: Push to the tap
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/pie-ai/homebrew-tagsweep.git" tap
+          mkdir -p tap/Formula
+          cp tagsweep.rb tap/Formula/tagsweep.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/tagsweep.rb
+          git diff --cached --quiet && { echo "formula unchanged"; exit 0; }
+          git commit -m "tagsweep ${GITHUB_REF_NAME}"
+          git push

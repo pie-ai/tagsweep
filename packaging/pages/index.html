@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tagsweep — delete old tags from a self-hosted Docker registry</title>
+<meta name="description" content="Deletes old tags from a CNCF distribution registry by keep-last, age and protection rules, so garbage-collect can free the space.">
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: #1a1a1a; --muted: #5a5a5a; --bg: #ffffff;
+    --code-bg: #f4f4f5; --border: #e4e4e7; --link: #0b5fff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #e8e8ea; --muted: #9a9aa2; --bg: #16161a;
+      --code-bg: #1f1f25; --border: #2e2e36; --link: #7aa2ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    max-width: 46rem; margin: 0 auto; padding: 3rem 1.25rem 5rem;
+    line-height: 1.6; color: var(--fg); background: var(--bg);
+  }
+  h1 { font-size: 2rem; margin: 0 0 .25rem; letter-spacing: -.02em; }
+  h2 { font-size: 1.15rem; margin: 2.5rem 0 .75rem; letter-spacing: -.01em; }
+  h3 { font-size: .95rem; margin: 1.5rem 0 .5rem; color: var(--muted); font-weight: 600; }
+  .lede { color: var(--muted); font-size: 1.05rem; margin: 0 0 1.5rem; }
+  a { color: var(--link); }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--border);
+    padding: .9rem 1rem; overflow-x: auto; border-radius: 6px;
+    font-size: .85rem; line-height: 1.5; margin: .5rem 0;
+  }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  p code { background: var(--code-bg); padding: .1rem .35rem; border-radius: 3px; font-size: .9em; }
+  .screen { font-size: .8rem; }
+  .note { color: var(--muted); font-size: .9rem; }
+  footer { margin-top: 4rem; padding-top: 1.5rem; border-top: 1px solid var(--border); color: var(--muted); font-size: .9rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem; margin: .5rem 0; }
+  th, td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+</style>
+
+<h1>tagsweep</h1>
+<p class="lede">Delete old tags from a self-hosted Docker registry.</p>
+
+<p>Every CI push adds a tag, and a self-hosted registry
+(<code>registry:2</code>/<code>registry:3</code>) never removes one.
+<code>tagsweep</code> deletes the old ones by rule — keep the newest N, only
+older than X, never fewer than M, never what matches a pattern — so that
+<code>registry garbage-collect</code> can free the space. Run it right after the
+push. Without <code>--delete</code> it only prints the plan.</p>
+
+<pre><code>tagsweep registry.example.org/team/app --keep-last 10 --protect '^v' --delete</code></pre>
+
+<h2>Install</h2>
+
+<h3>Homebrew — macOS and Linux</h3>
+<pre><code>brew install pie-ai/tagsweep/tagsweep</code></pre>
+
+<h3>Container</h3>
+<pre><code>docker run --rm ghcr.io/pie-ai/tagsweep tagsweep --help</code></pre>
+<p class="note">busybox-based, so it also works as a GitLab CI job image.</p>
+
+<h3>apt — Debian and Ubuntu</h3>
+<pre><code>curl -fsSL https://pie-ai.github.io/tagsweep/key.gpg \
+  | sudo tee /etc/apt/keyrings/tagsweep.asc &gt; /dev/null
+
+echo "deb [signed-by=/etc/apt/keyrings/tagsweep.asc] \
+  https://pie-ai.github.io/tagsweep stable main" \
+  | sudo tee /etc/apt/sources.list.d/tagsweep.list
+
+sudo apt update &amp;&amp; sudo apt install tagsweep</code></pre>
+<p class="note">Packages for <code>amd64</code>, <code>arm64</code> and
+<code>armhf</code>, statically linked.</p>
+
+<h3>Fedora, RHEL</h3>
+<pre><code>sudo curl -fsSLo /etc/yum.repos.d/tagsweep.repo \
+  https://pie-ai.github.io/tagsweep/tagsweep.repo
+sudo dnf install tagsweep</code></pre>
+
+<h3>Cargo</h3>
+<pre><code>cargo install tagsweep</code></pre>
+
+<h3>Prebuilt binary</h3>
+<table>
+  <tr><th>Platform</th><th>Archive</th></tr>
+  <tr><td>Linux x86_64</td><td><code>tagsweep-x86_64-unknown-linux-musl.tar.gz</code></td></tr>
+  <tr><td>Linux aarch64</td><td><code>tagsweep-aarch64-unknown-linux-musl.tar.gz</code></td></tr>
+  <tr><td>Linux armv7</td><td><code>tagsweep-armv7-unknown-linux-musleabihf.tar.gz</code></td></tr>
+  <tr><td>macOS Apple silicon</td><td><code>tagsweep-aarch64-apple-darwin.tar.gz</code></td></tr>
+  <tr><td>macOS Intel</td><td><code>tagsweep-x86_64-apple-darwin.tar.gz</code></td></tr>
+</table>
+<p class="note">On every <a href="https://github.com/pie-ai/tagsweep/releases">release</a>,
+with <code>SHA256SUMS</code>.</p>
+
+<footer>
+<a href="https://github.com/pie-ai/tagsweep">github.com/pie-ai/tagsweep</a> ·
+MIT or Apache-2.0
+</footer>
