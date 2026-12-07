@@ -138,7 +138,11 @@ jobs:
         if: matrix.rpm
         run: |
           cargo install cargo-generate-rpm --locked
+          # RPM forbids '-' in a version; a pre-release is written with '~',
+          # which also sorts it before the final version (0.1.0~rc.1 < 0.1.0).
+          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           cargo generate-rpm --target ${{ matrix.target }} --arch ${{ matrix.rpm }} \
+            --set-metadata "version = \"${version//-/\~}\"" \
             --output "tagsweep-${{ matrix.rpm }}.rpm"
 
       - name: Confirm the right binary went into the .rpm
