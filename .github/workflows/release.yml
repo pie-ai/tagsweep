@@ -181,14 +181,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Anything that is not a plain vX.Y.Z tag, and v0.0.1, is published
-          # as a pre-release.
+          # Anything with a suffix (v0.1.0-rc.1) is a pre-release. The `*-*`
+          # case must come first: `v[0-9]*.[0-9]*.[0-9]*` matches suffixed
+          # tags too, because `*` matches anything.
           prerelease=""
           case "${GITHUB_REF_NAME}" in
+            *-*) prerelease="--prerelease" ;;
             v[0-9]*.[0-9]*.[0-9]*) ;;
             *) prerelease="--prerelease" ;;
           esac
-          [ "${GITHUB_REF_NAME}" = "v0.0.1" ] && prerelease="--prerelease"
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
@@ -236,7 +237,7 @@ jobs:
           tags="-t $image:$version"
           # `latest` only for plain releases, never for pre-releases.
           case "${GITHUB_REF_NAME}" in
-            v0.0.1) ;;
+            *-*) ;;
             v[0-9]*.[0-9]*.[0-9]*) tags="$tags -t $image:latest" ;;
           esac
           docker buildx build --push \
@@ -361,9 +362,11 @@ jobs:
       - id: deploy
         uses: actions/deploy-pages@v4
 
+  # crates.io and the tap only for plain vX.Y.Z: a crates.io version can
+  # never be replaced, and the tap has no notion of a pre-release.
   crates:
     needs: release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -380,7 +383,7 @@ jobs:
 
   homebrew:
     needs: release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
