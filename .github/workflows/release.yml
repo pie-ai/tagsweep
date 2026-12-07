@@ -93,8 +93,10 @@ jobs:
       - name: Verify the binary is self-contained
         if: contains(matrix.target, 'musl')
         run: |
+          # `file` says "static-pie linked" for x86_64 and "statically linked"
+          # for aarch64; both are static.
           file target/${{ matrix.target }}/release/tagsweep | tee /tmp/file.txt
-          grep -q 'statically linked' /tmp/file.txt || {
+          grep -Eq 'statically linked|static-pie linked' /tmp/file.txt || {
             echo "::error::binary is not statically linked"
             exit 1
           }
@@ -145,7 +147,7 @@ jobs:
           mkdir -p rpmcheck && cd rpmcheck
           rpm2cpio ../tagsweep-${{ matrix.rpm }}.rpm | cpio -idm --quiet
           file usr/bin/tagsweep | tee /tmp/rpmarch.txt
-          grep -q 'statically linked' /tmp/rpmarch.txt
+          grep -Eq 'statically linked|static-pie linked' /tmp/rpmarch.txt
           case "${{ matrix.rpm }}" in
             x86_64)  grep -q 'x86-64' /tmp/rpmarch.txt ;;
             aarch64) grep -q 'ARM aarch64' /tmp/rpmarch.txt ;;
