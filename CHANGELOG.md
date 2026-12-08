@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — unreleased
+## 0.1.0 — 2026-12-08
 
 - First version: delete old tags from a CNCF distribution registry by
   `--keep-last`, `--older-than`, `--min-keep` and `--protect`; dry run by
