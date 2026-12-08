@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — unreleased
+## 0.2.0 — 2026-12-08
 
 - Nexus: manifests left untagged by pushing a tag again are listed through the
   Nexus REST API and deleted with `--untagged` once unused for
