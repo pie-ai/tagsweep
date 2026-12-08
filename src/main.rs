@@ -2,6 +2,7 @@
 
 mod cli;
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 use std::process::ExitCode;
 
@@ -10,7 +11,8 @@ use regex::Regex;
 use time::OffsetDateTime;
 
 use cli::Cli;
-use tagsweep::policy::{self, Reason, Rules};
+use tagsweep::nexus;
+use tagsweep::policy::{self, Reason, Rules, Untagged, UntaggedRules};
 use tagsweep::registry::{Client, Repository, TlsOptions};
 use tagsweep::report::{self, Outcome};
 use tagsweep::sweep;
@@ -54,26 +56,51 @@ fn run(args: Cli) -> Result<bool, String> {
         protect,
     };
 
+    let untagged_rules = UntaggedRules {
+        enabled: args.untagged,
+        older_than: args.untagged_older_than,
+    };
+
     let client = Client::new(host, &tls(&args)?, auth(&args)?).map_err(|e| e.to_string())?;
     let now = OffsetDateTime::now_utc();
+    let images: Vec<&str> = repos.iter().map(|r| r.path.as_str()).collect();
+    let mut on_nexus = nexus_manifests(&client, &args, &images)?;
 
     let mut plans = Vec::new();
     let mut ok = true;
     for repo in &repos {
         let name = format!("{}/{}", repo.host, repo.path);
-        let tags = match sweep::collect(&client, &repo.path, args.jobs) {
-            Ok(tags) => tags,
-            Err(err) => {
-                eprintln!("tagsweep: {name}: {err}");
-                ok = false;
-                continue;
-            }
-        };
-        let plan = policy::decide(tags, &rules, now);
+        let listed = on_nexus
+            .as_mut()
+            .map(|m| m.remove(&repo.path).unwrap_or_default());
+        let listed_digests: Option<HashSet<String>> = listed
+            .as_ref()
+            .map(|l| l.iter().map(|u| u.digest.clone()).collect());
+        let collected =
+            match sweep::collect(&client, &repo.path, args.jobs, listed_digests.as_ref()) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("tagsweep: {name}: {err}");
+                    ok = false;
+                    continue;
+                }
+            };
+        let tagged: HashSet<String> = collected.tags.iter().map(|t| t.digest.clone()).collect();
+        let mut plan = policy::decide(collected.tags, &rules, now);
         for d in plan.iter().filter(|d| d.reason == Reason::UnknownAge) {
             eprintln!(
                 "tagsweep: warning: {name}:{} has no usable creation date and is kept",
-                d.tag
+                d.tag.as_deref().unwrap_or_default()
+            );
+        }
+        if let Some(listed) = listed {
+            let untagged: Vec<Untagged> = listed
+                .into_iter()
+                .filter(|u| !tagged.contains(&u.digest) && !collected.children.contains(&u.digest))
+                .collect();
+            plan = policy::merge_untagged(
+                plan,
+                policy::decide_untagged(untagged, &untagged_rules, now),
             );
         }
         let failures = if args.delete {
@@ -108,6 +135,50 @@ fn run(args: Cli) -> Result<bool, String> {
         }
     }
     Ok(ok)
+}
+
+/// Digest-addressed manifests per image when the registry is a Nexus whose
+/// REST API can be found; `None` otherwise. A failed guess is a warning (when
+/// there is reason to believe it is a Nexus) and the run goes on with tags
+/// only; a failure with explicitly given --nexus-* options is an error.
+fn nexus_manifests(
+    client: &Client,
+    args: &Cli,
+    images: &[&str],
+) -> Result<Option<HashMap<String, Vec<Untagged>>>, String> {
+    let explicit = args.nexus_url.is_some() || args.nexus_repository.is_some();
+    let located = nexus::locate(
+        client,
+        args.nexus_url.as_deref(),
+        args.nexus_repository.as_deref(),
+        images[0],
+    );
+    let location = match located {
+        Ok(l) => l,
+        Err(e) if explicit => return Err(format!("Nexus: {e}")),
+        Err(e) => {
+            let server = client.server().unwrap_or_default();
+            if nexus::is_nexus_server(&server) || args.untagged {
+                eprintln!(
+                    "tagsweep: warning: untagged manifests cannot be listed: {e}; \
+                     pass --nexus-url and/or --nexus-repository"
+                );
+            }
+            return Ok(None);
+        }
+    };
+    match nexus::digest_manifests(client, &location, images) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if explicit => Err(format!("Nexus {}: {e}", location.repository)),
+        Err(e) => {
+            eprintln!(
+                "tagsweep: warning: Nexus {}: listing assets failed, untagged manifests are \
+                 not shown: {e}",
+                location.repository
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn tls(args: &Cli) -> Result<TlsOptions, String> {

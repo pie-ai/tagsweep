@@ -1,6 +1,6 @@
 [package]
 name = "tagsweep"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Delete old tags from a self-hosted Docker registry so garbage-collect can free the space"

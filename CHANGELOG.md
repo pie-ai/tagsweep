@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 — unreleased
+
+- Nexus: manifests left untagged by pushing a tag again are listed through the
+  Nexus REST API and deleted with `--untagged` once unused for
+  `--untagged-older-than` (default 7d). REST API and repository are found
+  automatically or given with `--nexus-url` / `--nexus-repository`.
+- JSON: `tag` is `null` for untagged manifests, which carry `last_used`.
+
 ## 0.1.0 — 2026-12-08
 
 - First version: delete old tags from a CNCF distribution registry by

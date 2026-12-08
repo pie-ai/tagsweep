@@ -1,6 +1,6 @@
 //! Minimal client for the OCI distribution API v2 as served by CNCF
-//! distribution: list tags, resolve digests, read the image creation date and
-//! delete manifests.
+//! distribution and Nexus: list tags, resolve digests, read the image creation
+//! date and delete manifests.
 
 use std::fmt;
 use std::time::Duration;
@@ -134,6 +134,15 @@ struct ImageConfig {
     created: Option<String>,
 }
 
+/// What a manifest digest tells about its image.
+#[derive(Debug, Default)]
+pub struct ManifestInfo {
+    /// `created` of the image config; for an index, of its first platform image.
+    pub created: Option<OffsetDateTime>,
+    /// Digests an index refers to; empty for a plain image manifest.
+    pub children: Vec<String>,
+}
+
 impl Client {
     pub fn new(host: &str, tls: &TlsOptions, auth: Option<(String, String)>) -> Result<Self> {
         let mut builder = Http::builder()
@@ -185,6 +194,29 @@ impl Client {
         Ok(resp)
     }
 
+    /// `<scheme>://<host>` of the registry.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// The `Server` header of `/v2/`, e.g. `Nexus/3.70.4-02 (OSS)`. `None` on
+    /// any error: this only feeds a guess.
+    pub fn server(&self) -> Option<String> {
+        let resp = self
+            .send(self.http.get(format!("{}/v2/", self.base)))
+            .ok()?;
+        resp.headers()
+            .get(reqwest::header::SERVER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    }
+
+    /// GET an absolute URL with the registry's credentials and TLS settings,
+    /// e.g. the Nexus REST API. Fails on any non-success status.
+    pub fn get_url(&self, url: &str) -> Result<Response> {
+        checked(self.send(self.http.get(url))?)
+    }
+
     /// All tags of a repository, following `Link: <…>; rel="next"` pagination.
     pub fn tags(&self, repo: &str) -> Result<Vec<String>> {
         let mut url = format!("{}/v2/{repo}/tags/list", self.base);
@@ -227,29 +259,32 @@ impl Client {
         Ok(Some(digest.to_string()))
     }
 
-    /// The `created` date of the image a manifest digest describes. For an
-    /// index, the first real platform image is used. `None` when the date is
-    /// missing or unparsable.
-    pub fn created(&self, repo: &str, digest: &str) -> Result<Option<OffsetDateTime>> {
+    /// The `created` date of the image a manifest digest describes, and the
+    /// children if it is an index. For an index, the first real platform image
+    /// is dated. `created` is `None` when the date is missing or unparsable.
+    pub fn created(&self, repo: &str, digest: &str) -> Result<ManifestInfo> {
         let mut manifest = self.manifest(repo, digest)?;
+        let mut info = ManifestInfo::default();
         if let Some(entries) = manifest.manifests {
+            info.children = entries.iter().map(|e| e.digest.clone()).collect();
             // buildx attestation manifests are listed with platform unknown/unknown.
             let Some(child) = entries
                 .iter()
                 .find(|e| e.platform.as_ref().is_none_or(|p| p.os != "unknown"))
             else {
-                return Ok(None);
+                return Ok(info);
             };
             manifest = self.manifest(repo, &child.digest)?;
         }
         let Some(config) = manifest.config else {
-            return Ok(None);
+            return Ok(info);
         };
         let url = format!("{}/v2/{repo}/blobs/{}", self.base, config.digest);
         let config: ImageConfig = checked(self.send(self.http.get(&url))?)?.json()?;
-        Ok(config
+        info.created = config
             .created
-            .and_then(|c| OffsetDateTime::parse(&c, &Rfc3339).ok()))
+            .and_then(|c| OffsetDateTime::parse(&c, &Rfc3339).ok());
+        Ok(info)
     }
 
     fn manifest(&self, repo: &str, digest: &str) -> Result<Manifest> {
@@ -280,7 +315,18 @@ fn checked(resp: Response) -> Result<Response> {
     }
     let status = resp.status();
     let url = resp.url().clone();
-    let body = resp.text().unwrap_or_default();
+    // An HTML error page (proxies, Nexus on a connector port) says nothing
+    // the status does not; registry errors are JSON and worth showing.
+    let html = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("html"));
+    let body = if html {
+        String::new()
+    } else {
+        resp.text().unwrap_or_default()
+    };
     let body = body.trim();
     Err(Error(if body.is_empty() {
         format!("{url}: {status}")

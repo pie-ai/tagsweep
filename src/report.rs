@@ -31,7 +31,8 @@ impl Outcome<'_> {
     }
 
     fn summary(&self) -> String {
-        let total = self.plan.len();
+        let total = self.plan.iter().filter(|d| d.tag.is_some()).count();
+        let untagged = self.plan.len() - total;
         let deleted = self
             .plan
             .iter()
@@ -43,14 +44,19 @@ impl Outcome<'_> {
             .iter()
             .filter(|d| d.reason == Reason::SharedDigest)
             .count();
+        let counted = if untagged > 0 {
+            format!("{total} tags, {untagged} untagged")
+        } else {
+            format!("{total} tags")
+        };
         let mut line = if self.dry_run {
             format!(
-                "{}: {total} tags, {deleted} to delete (dry run, pass --delete), {kept} kept",
+                "{}: {counted}, {deleted} to delete (dry run, pass --delete), {kept} kept",
                 self.repository
             )
         } else {
             format!(
-                "{}: {total} tags, {deleted} deleted, {kept} kept",
+                "{}: {counted}, {deleted} deleted, {kept} kept",
                 self.repository
             )
         };
@@ -84,9 +90,10 @@ pub fn table(outcome: &Outcome) -> String {
         .iter()
         .map(|d| {
             [
-                d.tag.clone(),
+                d.tag.clone().unwrap_or_else(|| "(untagged)".into()),
                 short_digest(&d.digest).to_string(),
-                date(d.created),
+                // Untagged rows show when they were last pushed or pulled.
+                date(d.created.or(d.last_used)),
                 outcome.action(d).to_string(),
                 d.reason.as_str().to_string(),
             ]
@@ -130,9 +137,11 @@ struct JsonOutcome<'a> {
 
 #[derive(Serialize)]
 struct JsonTag<'a> {
-    tag: &'a str,
+    tag: Option<&'a str>,
     digest: &'a str,
     created: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_used: Option<String>,
     action: &'static str,
     reason: Reason,
 }
@@ -153,9 +162,10 @@ pub fn json(outcomes: &[Outcome]) -> String {
                 .plan
                 .iter()
                 .map(|d| JsonTag {
-                    tag: &d.tag,
+                    tag: d.tag.as_deref(),
                     digest: &d.digest,
                     created: d.created.and_then(|c| c.format(&Rfc3339).ok()),
+                    last_used: d.last_used.and_then(|c| c.format(&Rfc3339).ok()),
                     action: o.action(d),
                     reason: d.reason,
                 })
@@ -177,16 +187,18 @@ mod tests {
     fn plan() -> Vec<Decision> {
         vec![
             Decision {
-                tag: "new".into(),
+                tag: Some("new".into()),
                 digest: "sha256:aaaaaaaaaaaaaaaaaaaa".into(),
                 created: Some(OffsetDateTime::UNIX_EPOCH),
+                last_used: None,
                 delete: false,
                 reason: Reason::Newest,
             },
             Decision {
-                tag: "old".into(),
+                tag: Some("old".into()),
                 digest: "sha256:bbbbbbbbbbbbbbbbbbbb".into(),
                 created: None,
+                last_used: None,
                 delete: true,
                 reason: Reason::Expired,
             },
@@ -226,5 +238,36 @@ mod tests {
         assert_eq!(v[0]["tags"][1]["action"], "failed");
         assert_eq!(v[0]["tags"][1]["reason"], "expired");
         assert_eq!(v[0]["tags"][0]["created"], "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn untagged_rows() {
+        let mut plan = plan();
+        plan.push(Decision {
+            tag: None,
+            digest: "sha256:cccccccccccccccccccc".into(),
+            created: None,
+            last_used: Some(OffsetDateTime::UNIX_EPOCH),
+            delete: false,
+            reason: Reason::UntaggedNotRequested,
+        });
+        let o = Outcome {
+            repository: "h/app",
+            dry_run: true,
+            plan: &plan,
+            failures: &[],
+        };
+        let out = table(&o);
+        assert!(out.contains(
+            "(untagged)  cccccccccccc  1970-01-01 00:00  keep    untagged (pass --untagged)\n"
+        ));
+        assert!(out.ends_with(
+            "h/app: 2 tags, 1 untagged, 1 to delete (dry run, pass --delete), 2 kept\n"
+        ));
+        let v: serde_json::Value = serde_json::from_str(&json(&[o])).unwrap();
+        assert_eq!(v[0]["tags"][2]["tag"], serde_json::Value::Null);
+        assert_eq!(v[0]["tags"][2]["last_used"], "1970-01-01T00:00:00Z");
+        assert_eq!(v[0]["tags"][2]["reason"], "untagged_not_requested");
+        assert!(v[0]["tags"][0].get("last_used").is_none());
     }
 }

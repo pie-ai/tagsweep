@@ -420,6 +420,6 @@ fn library_reads_dates_through_an_index() {
         ca_cert_pem: None,
     };
     let client = Client::new(&reg.host, &tls, None).unwrap();
-    let got = client.created("app", &digest).unwrap().unwrap();
+    let got = client.created("app", &digest).unwrap().created.unwrap();
     assert_eq!(got.unix_timestamp(), 1_741_064_767);
 }

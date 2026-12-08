@@ -19,7 +19,7 @@ use std::time::Duration;
         "\n",
         env!("CARGO_PKG_REPOSITORY")
     ),
-    about = "Delete old tags from a Docker registry (CNCF distribution)",
+    about = "Delete old tags from a Docker registry (CNCF distribution, Nexus)",
     long_about = "Deletes old tags from repositories in a self-hosted registry \
                   (CNCF distribution, `registry:2`/`registry:3`) so that a later \
                   `registry garbage-collect` can free the storage.\n\n\
@@ -28,7 +28,9 @@ use std::time::Duration;
                   config; tags whose age cannot be determined are never deleted.\n\n\
                   The registry deletes by manifest digest, which removes every tag \
                   pointing to it. A digest is therefore only deleted when all of its \
-                  tags are due.",
+                  tags are due.\n\n\
+                  On Nexus, manifests left untagged by pushing a tag again are listed \
+                  too (found through the Nexus REST API) and deleted with --untagged.",
     group(ArgGroup::new("rule").required(true).multiple(true).args(["keep_last", "older_than"]))
 )]
 pub struct Cli {
@@ -52,6 +54,23 @@ pub struct Cli {
     /// Never delete tags matching this regular expression (repeatable)
     #[arg(long, value_name = "REGEX")]
     pub protect: Vec<String>,
+
+    /// Nexus: also delete untagged manifests unused for --untagged-older-than
+    #[arg(long, env = "TAGSWEEP_UNTAGGED")]
+    pub untagged: bool,
+
+    /// Nexus: grace period since the last push or pull of an untagged manifest
+    #[arg(long, value_name = "DURATION", value_parser = humantime::parse_duration,
+          default_value = "7d", env = "TAGSWEEP_UNTAGGED_OLDER_THAN")]
+    pub untagged_older_than: Duration,
+
+    /// Nexus base URL for the REST API, if not on the registry host
+    #[arg(long, value_name = "URL", env = "TAGSWEEP_NEXUS_URL")]
+    pub nexus_url: Option<String>,
+
+    /// Nexus repository name, if it cannot be found automatically
+    #[arg(long, value_name = "NAME", env = "TAGSWEEP_NEXUS_REPOSITORY")]
+    pub nexus_repository: Option<String>,
 
     /// Actually delete; without it only the plan is printed
     #[arg(long)]

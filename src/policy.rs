@@ -1,4 +1,5 @@
-//! Retention decisions for the tags of one repository.
+//! Retention decisions for the tags of one repository, and for the untagged
+//! manifests Nexus keeps after a tag was pushed over.
 //!
 //! Pure on purpose: no I/O, and the clock is passed in, so every rule
 //! combination can be tested without a registry.
@@ -62,6 +63,15 @@ pub enum Reason {
     Orphaned,
     /// Companion whose subject stays.
     SubjectKept,
+    /// Untagged manifest, unused for longer than `--untagged-older-than`.
+    Untagged,
+    /// Untagged manifest, pushed or pulled too recently.
+    UntaggedRecent,
+    /// Untagged manifest; deleting untagged manifests needs `--untagged`.
+    UntaggedNotRequested,
+    /// Untagged manifest kept because an untagged index of the same
+    /// repository stays and may refer to it.
+    UntaggedIndexKept,
 }
 
 impl Reason {
@@ -77,17 +87,39 @@ impl Reason {
             Reason::SubjectDeleted => "subject deleted",
             Reason::Orphaned => "orphaned",
             Reason::SubjectKept => "subject kept",
+            Reason::Untagged => "untagged",
+            Reason::UntaggedRecent => "untagged, recent",
+            Reason::UntaggedNotRequested => "untagged (pass --untagged)",
+            Reason::UntaggedIndexKept => "untagged, index kept",
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Decision {
-    pub tag: String,
+    /// `None` for an untagged manifest.
+    pub tag: Option<String>,
     pub digest: String,
     pub created: Option<OffsetDateTime>,
+    /// Untagged manifests only: the later of last push and last pull.
+    pub last_used: Option<OffsetDateTime>,
     pub delete: bool,
     pub reason: Reason,
+}
+
+/// An untagged manifest as Nexus reports it.
+pub struct Untagged {
+    pub digest: String,
+    pub is_index: bool,
+    /// The later of last push and last pull; `None` if Nexus has neither.
+    pub last_used: Option<OffsetDateTime>,
+}
+
+pub struct UntaggedRules {
+    /// `--untagged`: delete at all.
+    pub enabled: bool,
+    /// `--untagged-older-than`.
+    pub older_than: Duration,
 }
 
 /// The subject digest of a cosign companion tag, e.g.
@@ -142,9 +174,10 @@ pub fn decide(tags: Vec<Tag>, rules: &Rules, now: OffsetDateTime) -> Vec<Decisio
             _ => Reason::UnknownAge,
         };
         decisions.push(Decision {
-            tag: name,
+            tag: Some(name),
             digest,
             created,
+            last_used: None,
             delete: reason == Reason::Expired,
             reason,
         });
@@ -181,14 +214,84 @@ pub fn decide(tags: Vec<Tag>, rules: &Rules, now: OffsetDateTime) -> Vec<Decisio
             Reason::SubjectKept
         };
         decisions.push(Decision {
-            tag: name,
+            tag: Some(name),
             digest,
             created: None,
+            last_used: None,
             delete: reason != Reason::SubjectKept,
             reason,
         });
     }
 
+    spare_shared_digests(&mut decisions);
+    decisions
+}
+
+/// Decides for untagged manifests, most recently used first. Without
+/// `--untagged` they are only listed. Without fetching an untagged index its
+/// children are unknown, so while one stays, every untagged image manifest
+/// stays with it.
+pub fn decide_untagged(
+    mut untagged: Vec<Untagged>,
+    rules: &UntaggedRules,
+    now: OffsetDateTime,
+) -> Vec<Decision> {
+    let cutoff = now - rules.older_than;
+    untagged.sort_by(|a, b| {
+        b.last_used
+            .cmp(&a.last_used)
+            .then_with(|| b.digest.cmp(&a.digest))
+    });
+    let mut decisions: Vec<(bool, Decision)> = untagged
+        .into_iter()
+        .map(|u| {
+            let reason = if !rules.enabled {
+                Reason::UntaggedNotRequested
+            } else if u.last_used.is_none_or(|t| t > cutoff) {
+                Reason::UntaggedRecent
+            } else {
+                Reason::Untagged
+            };
+            let decision = Decision {
+                tag: None,
+                digest: u.digest,
+                created: None,
+                last_used: u.last_used,
+                delete: reason == Reason::Untagged,
+                reason,
+            };
+            (u.is_index, decision)
+        })
+        .collect();
+    let index_kept = decisions.iter().any(|(is_index, d)| *is_index && !d.delete);
+    if index_kept {
+        for (is_index, d) in &mut decisions {
+            if !*is_index && d.delete {
+                d.delete = false;
+                d.reason = Reason::UntaggedIndexKept;
+            }
+        }
+    }
+    decisions.into_iter().map(|(_, d)| d).collect()
+}
+
+/// Appends the untagged decisions to the tag decisions. A companion whose
+/// subject is an untagged manifest deleted now goes with it.
+pub fn merge_untagged(mut decisions: Vec<Decision>, untagged: Vec<Decision>) -> Vec<Decision> {
+    let deleted: HashSet<&str> = untagged
+        .iter()
+        .filter(|d| d.delete)
+        .map(|d| d.digest.as_str())
+        .collect();
+    for d in &mut decisions {
+        let subject = d.tag.as_deref().and_then(companion_subject);
+        if d.reason == Reason::SubjectKept && subject.is_some_and(|s| deleted.contains(s.as_str()))
+        {
+            d.delete = true;
+            d.reason = Reason::SubjectDeleted;
+        }
+    }
+    decisions.extend(untagged);
     spare_shared_digests(&mut decisions);
     decisions
 }
@@ -243,12 +346,15 @@ mod tests {
     fn deleted(ds: &[Decision]) -> Vec<&str> {
         ds.iter()
             .filter(|d| d.delete)
-            .map(|d| d.tag.as_str())
+            .map(|d| d.tag.as_deref().unwrap_or("(untagged)"))
             .collect()
     }
 
     fn reason_of(ds: &[Decision], tag: &str) -> Reason {
-        ds.iter().find(|d| d.tag == tag).unwrap().reason
+        ds.iter()
+            .find(|d| d.tag.as_deref() == Some(tag))
+            .unwrap()
+            .reason
     }
 
     fn five() -> Vec<Tag> {
@@ -428,5 +534,100 @@ mod tests {
         assert_eq!(companion_subject(&format!("sha256-{hex}.txt")), None);
         assert_eq!(companion_subject("sha256-abc.sig"), None);
         assert_eq!(companion_subject("v1.0"), None);
+    }
+
+    fn untagged(digest: &str, is_index: bool, days_unused: Option<i64>) -> Untagged {
+        Untagged {
+            digest: digest.into(),
+            is_index,
+            last_used: days_unused
+                .map(|d| OffsetDateTime::from_unix_timestamp(NOW - d * DAY).unwrap()),
+        }
+    }
+
+    fn untagged_rules(enabled: bool, days: u64) -> UntaggedRules {
+        UntaggedRules {
+            enabled,
+            older_than: Duration::from_secs(days * 86_400),
+        }
+    }
+
+    fn reason_of_digest(ds: &[Decision], digest: &str) -> Reason {
+        ds.iter().find(|d| d.digest == digest).unwrap().reason
+    }
+
+    #[test]
+    fn untagged_are_only_listed_without_the_flag() {
+        let ds = decide_untagged(
+            vec![untagged("d:a", false, Some(30))],
+            &untagged_rules(false, 7),
+            now(),
+        );
+        assert!(!ds[0].delete);
+        assert_eq!(ds[0].reason, Reason::UntaggedNotRequested);
+        assert_eq!(ds[0].tag, None);
+    }
+
+    #[test]
+    fn untagged_go_after_the_grace_period() {
+        let ds = decide_untagged(
+            vec![
+                untagged("d:old", false, Some(30)),
+                untagged("d:new", false, Some(2)),
+                untagged("d:never", false, None),
+            ],
+            &untagged_rules(true, 7),
+            now(),
+        );
+        assert_eq!(reason_of_digest(&ds, "d:old"), Reason::Untagged);
+        assert_eq!(reason_of_digest(&ds, "d:new"), Reason::UntaggedRecent);
+        assert_eq!(reason_of_digest(&ds, "d:never"), Reason::UntaggedRecent);
+        assert_eq!(ds.iter().filter(|d| d.delete).count(), 1);
+    }
+
+    #[test]
+    fn a_kept_untagged_index_keeps_untagged_images() {
+        let ds = decide_untagged(
+            vec![
+                untagged("d:index", true, Some(1)),
+                untagged("d:child", false, Some(30)),
+            ],
+            &untagged_rules(true, 7),
+            now(),
+        );
+        assert_eq!(reason_of_digest(&ds, "d:child"), Reason::UntaggedIndexKept);
+        assert!(ds.iter().all(|d| !d.delete));
+
+        let ds = decide_untagged(
+            vec![
+                untagged("d:index", true, Some(30)),
+                untagged("d:child", false, Some(30)),
+            ],
+            &untagged_rules(true, 7),
+            now(),
+        );
+        assert!(ds.iter().all(|d| d.delete));
+    }
+
+    #[test]
+    fn companion_of_a_deleted_untagged_manifest_goes_too() {
+        let a: String = std::iter::repeat_n('a', 64).collect();
+        let tags = vec![img("new", "d:new", 1), companion('a', true)];
+        let ds = decide(tags, &rules(Some(1), None), now());
+        assert_eq!(
+            reason_of(&ds, &format!("sha256-{a}.sig")),
+            Reason::SubjectKept
+        );
+        let u = decide_untagged(
+            vec![untagged(&format!("sha256:{a}"), false, Some(30))],
+            &untagged_rules(true, 7),
+            now(),
+        );
+        let ds = merge_untagged(ds, u);
+        assert_eq!(
+            reason_of(&ds, &format!("sha256-{a}.sig")),
+            Reason::SubjectDeleted
+        );
+        assert_eq!(ds.iter().filter(|d| d.delete).count(), 2);
     }
 }

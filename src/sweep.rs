@@ -8,10 +8,24 @@ use std::thread;
 use crate::policy::{Decision, Kind, Tag, companion_subject};
 use crate::registry::{Client, Result};
 
+/// A repository's tags and the digests their indexes refer to.
+pub struct Collected {
+    pub tags: Vec<Tag>,
+    /// Children of tagged indexes: untagged, but in use.
+    pub children: HashSet<String>,
+}
+
 /// Reads every tag with its digest, and the creation date of every distinct
 /// image digest. Companion subjects that are not tagged are looked up, so a
 /// signature of an untagged child manifest is not mistaken for an orphan.
-pub fn collect(client: &Client, repo: &str, jobs: usize) -> Result<Vec<Tag>> {
+/// With `existing` (the digests Nexus lists) they are not requested at all:
+/// a request would refresh their `lastDownloaded`.
+pub fn collect(
+    client: &Client,
+    repo: &str,
+    jobs: usize,
+    existing: Option<&HashSet<String>>,
+) -> Result<Collected> {
     let names = client.tags(repo)?;
     let digests = par_map(&names, jobs, |name| client.digest(repo, name));
 
@@ -30,12 +44,16 @@ pub fn collect(client: &Client, repo: &str, jobs: usize) -> Result<Vec<Tag>> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let created: HashMap<String, _> = image_digests
+    let infos: HashMap<String, _> = image_digests
         .iter()
         .cloned()
         .zip(par_map(&image_digests, jobs, |d| client.created(repo, d)))
         .map(|(d, c)| c.map(|c| (d, c)))
         .collect::<Result<_>>()?;
+    let children: HashSet<String> = infos
+        .values()
+        .flat_map(|i| i.children.iter().cloned())
+        .collect();
 
     let known: HashSet<&String> = image_digests.iter().collect();
     let untagged_subjects: Vec<String> = tagged
@@ -45,30 +63,37 @@ pub fn collect(client: &Client, repo: &str, jobs: usize) -> Result<Vec<Tag>> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let existing: HashMap<String, bool> = untagged_subjects
-        .iter()
-        .cloned()
-        .zip(par_map(&untagged_subjects, jobs, |s| {
-            client.digest(repo, s)
-        }))
-        .map(|(s, d)| d.map(|d| (s, d.is_some())))
-        .collect::<Result<_>>()?;
+    let exists: HashMap<String, bool> = match existing {
+        Some(listed) => untagged_subjects
+            .iter()
+            .map(|s| (s.clone(), listed.contains(s)))
+            .collect(),
+        None => untagged_subjects
+            .iter()
+            .cloned()
+            .zip(par_map(&untagged_subjects, jobs, |s| {
+                client.digest(repo, s)
+            }))
+            .map(|(s, d)| d.map(|d| (s, d.is_some())))
+            .collect::<Result<_>>()?,
+    };
 
-    Ok(tagged
+    let tags = tagged
         .into_iter()
         .map(|(name, digest)| {
             let kind = match companion_subject(&name) {
                 Some(subject) => Kind::Companion {
-                    subject_exists: known.contains(&subject) || existing[&subject],
+                    subject_exists: known.contains(&subject) || exists[&subject],
                     subject,
                 },
                 None => Kind::Image {
-                    created: created[&digest],
+                    created: infos[&digest].created,
                 },
             };
             Tag { name, digest, kind }
         })
-        .collect())
+        .collect();
+    Ok(Collected { tags, children })
 }
 
 /// Deletes every digest marked for deletion, once each and sequentially.

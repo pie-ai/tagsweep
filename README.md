@@ -1,8 +1,8 @@
 # tagsweep
 
 Delete old tags from a self-hosted Docker registry (CNCF distribution,
-`registry:2` / `registry:3`) so that `registry garbage-collect` can free the
-storage. Meant to run in CI right after a push.
+`registry:2` / `registry:3`, or Nexus Repository) so that the registry's
+garbage collection can free the storage. Meant to run in CI right after a push.
 
 ```console
 $ tagsweep registry.example.org/team/app --keep-last 5 --protect '^v\d' --protect '^latest$'
@@ -92,6 +92,44 @@ cd /srv/registry && /usr/local/bin/tagsweep-gc registry
 for the seconds the collection takes. `--delete-untagged` also removes the
 platform images of deleted multi-arch indexes.
 
+## Nexus
+
+Nexus keeps the old manifest when a tag is pushed again, e.g. when the same
+commit is rebuilt: it is still pullable by digest, but no longer has a tag and
+so does not show in `tags/list`. tagsweep finds these through the Nexus REST
+API and lists them as `(untagged)` (`"tag": null` in JSON), with the time of
+their last push or pull in the date column (`last_used` in JSON).
+
+| Option | |
+|---|---|
+| `--untagged` | also delete untagged manifests (with `--delete`) |
+| `--untagged-older-than DUR` | … once unused for this long (default `7d`) |
+| `--nexus-url URL` | REST API, if not on the registry host |
+| `--nexus-repository NAME` | Nexus repository, if it cannot be found |
+
+- **Finding the REST API.** tagsweep tries `/service/rest` on the registry
+  host and looks for the Docker hosted repository that contains the image. A
+  registry reached through a connector port or a proxy that only forwards
+  `/v2/` needs `--nexus-url https://nexus.example.org`. If the guess fails,
+  tagsweep warns and carries on with tags only; if given options fail, it
+  exits with 1.
+- **Grace period.** Deployments that pin an image by digest
+  (`app@sha256:…`) pull exactly such untagged manifests. Only those unused for
+  `--untagged-older-than` are deleted; tagsweep itself never reads them
+  through the registry API, so it does not keep them fresh.
+- **Multi-arch.** The platform manifests of a tagged index are not untagged.
+  While an untagged index stays, all untagged manifests of that repository
+  stay with it.
+- **Cost.** The REST API lists the whole Nexus repository ten assets per
+  request. One run reads it once for all given repositories; for a large
+  Nexus, run `--untagged` nightly rather than after every push.
+- **Rights.** The user needs `nx-repository-view-docker-<repo>-browse`,
+  `-read` and `-delete`.
+
+Deleting frees nothing on disk yet. Schedule two Nexus tasks (Administration →
+System → Tasks), e.g. nightly: **Docker – Delete unused manifests and images**,
+then **Admin – Compact blob store** for the blob store of the repository.
+
 ## Connection
 
 | Option | |
@@ -103,7 +141,7 @@ platform images of deleted multi-arch indexes.
 | `--jobs N` | parallel requests while reading (default 8) |
 | `--json` | plan and result as JSON |
 
-Token auth (`auth.token`) is not supported. Exit codes: 0 success, 1 error, 2
+Token auth (`auth.token`) is not supported; Nexus with basic auth works. Exit codes: 0 success, 1 error, 2
 usage.
 
 ## Install
