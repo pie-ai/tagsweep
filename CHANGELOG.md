@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 — 2026-12-08
+
+- `tagsweep usage`: storage per namespace (names split at `/` and `.`,
+  `--depth` or a tree) and what cleanup scenarios would free, side by side;
+  layers shared between images and namespaces are counted once. On Nexus,
+  untagged manifests are counted without being read unless
+  `--read-untagged`, and the blob store size is shown.
+
 ## 0.2.0 — 2026-12-08
 
 - Nexus: manifests left untagged by pushing a tag again are listed through the

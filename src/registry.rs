@@ -103,19 +103,26 @@ pub struct Client {
 }
 
 #[derive(Deserialize)]
-struct TagList {
-    tags: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
 struct Manifest {
     config: Option<Descriptor>,
+    layers: Option<Vec<Descriptor>>,
     manifests: Option<Vec<IndexEntry>>,
+}
+
+impl Manifest {
+    fn blobs(&self) -> impl Iterator<Item = (String, u64)> + '_ {
+        self.config
+            .iter()
+            .chain(self.layers.iter().flatten())
+            .map(|d| (d.digest.clone(), d.size))
+    }
 }
 
 #[derive(Deserialize)]
 struct Descriptor {
     digest: String,
+    #[serde(default)]
+    size: u64,
 }
 
 #[derive(Deserialize)]
@@ -141,6 +148,9 @@ pub struct ManifestInfo {
     pub created: Option<OffsetDateTime>,
     /// Digests an index refers to; empty for a plain image manifest.
     pub children: Vec<String>,
+    /// Config and layer blobs with their sizes, of every platform image for
+    /// an index. Only filled by `inspect(…, true)`.
+    pub blobs: Vec<(String, u64)>,
 }
 
 impl Client {
@@ -217,14 +227,32 @@ impl Client {
         checked(self.send(self.http.get(url))?)
     }
 
-    /// All tags of a repository, following `Link: <…>; rel="next"` pagination.
+    /// All tags of a repository.
     pub fn tags(&self, repo: &str) -> Result<Vec<String>> {
-        let mut url = format!("{}/v2/{repo}/tags/list", self.base);
+        self.paged(&format!("{}/v2/{repo}/tags/list", self.base), "tags")
+            .map_err(|e| match e {
+                Paged::NotFound => Error(format!("{repo}: repository not found")),
+                Paged::Other(e) => e,
+            })
+    }
+
+    /// All repositories of the registry (`/v2/_catalog`).
+    pub fn catalog(&self) -> Result<Vec<String>> {
+        self.paged(&format!("{}/v2/_catalog?n=1000", self.base), "repositories")
+            .map_err(|e| match e {
+                Paged::NotFound => Error(format!("{}: the registry has no catalog", self.base)),
+                Paged::Other(e) => e,
+            })
+    }
+
+    /// A string list under `key`, following `Link: <…>; rel="next"`.
+    fn paged(&self, first: &str, key: &str) -> std::result::Result<Vec<String>, Paged> {
+        let mut url = first.to_string();
         let mut all = Vec::new();
         loop {
             let resp = self.send(self.http.get(&url))?;
             if resp.status() == StatusCode::NOT_FOUND {
-                return Err(Error(format!("{repo}: repository not found")));
+                return Err(Paged::NotFound);
             }
             let resp = checked(resp)?;
             let next = resp
@@ -232,8 +260,14 @@ impl Client {
                 .get(LINK)
                 .and_then(|v| v.to_str().ok())
                 .and_then(next_link);
-            let list: TagList = resp.json()?;
-            all.extend(list.tags.unwrap_or_default());
+            let page: serde_json::Value = resp.json().map_err(Error::from)?;
+            all.extend(
+                page[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string)),
+            );
             match next {
                 Some(path) if path.starts_with('/') => url = format!("{}{path}", self.base),
                 Some(abs) => url = abs,
@@ -263,18 +297,36 @@ impl Client {
     /// children if it is an index. For an index, the first real platform image
     /// is dated. `created` is `None` when the date is missing or unparsable.
     pub fn created(&self, repo: &str, digest: &str) -> Result<ManifestInfo> {
+        self.inspect(repo, digest, false)
+    }
+
+    /// Like `created`, and with `blobs` also every config and layer blob —
+    /// which for an index means reading every child.
+    pub fn inspect(&self, repo: &str, digest: &str, blobs: bool) -> Result<ManifestInfo> {
         let mut manifest = self.manifest(repo, digest)?;
         let mut info = ManifestInfo::default();
-        if let Some(entries) = manifest.manifests {
+        if let Some(entries) = manifest.manifests.take() {
             info.children = entries.iter().map(|e| e.digest.clone()).collect();
             // buildx attestation manifests are listed with platform unknown/unknown.
-            let Some(child) = entries
-                .iter()
-                .find(|e| e.platform.as_ref().is_none_or(|p| p.os != "unknown"))
-            else {
+            let real = |e: &IndexEntry| e.platform.as_ref().is_none_or(|p| p.os != "unknown");
+            let mut dated = None;
+            if blobs {
+                for entry in &entries {
+                    let child = self.manifest(repo, &entry.digest)?;
+                    info.blobs.extend(child.blobs());
+                    if dated.is_none() && real(entry) {
+                        dated = Some(child);
+                    }
+                }
+            } else if let Some(entry) = entries.iter().find(|e| real(e)) {
+                dated = Some(self.manifest(repo, &entry.digest)?);
+            }
+            let Some(child) = dated else {
                 return Ok(info);
             };
-            manifest = self.manifest(repo, &child.digest)?;
+            manifest = child;
+        } else if blobs {
+            info.blobs.extend(manifest.blobs());
         }
         let Some(config) = manifest.config else {
             return Ok(info);
@@ -306,6 +358,17 @@ impl Client {
             ))),
             _ => checked(resp).map(|_| ()),
         }
+    }
+}
+
+enum Paged {
+    NotFound,
+    Other(Error),
+}
+
+impl From<Error> for Paged {
+    fn from(e: Error) -> Self {
+        Paged::Other(e)
     }
 }
 

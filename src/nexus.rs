@@ -58,6 +58,20 @@ struct Asset {
     last_modified: Option<String>,
     #[serde(rename = "lastDownloaded")]
     last_downloaded: Option<String>,
+    #[serde(rename = "fileSize", default)]
+    file_size: u64,
+}
+
+/// What one pass over a repository's assets yields.
+#[derive(Default)]
+pub struct Scan {
+    /// Digest-addressed manifests per wanted image — tagged ones included;
+    /// the caller subtracts those.
+    pub manifests: HashMap<String, Vec<Untagged>>,
+    /// Size of every blob in the repository (blobs are not per image).
+    pub blobs: HashMap<String, u64>,
+    /// Size of all assets: blobs, manifests, tag entries.
+    pub total_bytes: u64,
 }
 
 fn url(base: &str, path: &str, params: &[(&str, &str)]) -> Result<String> {
@@ -142,17 +156,15 @@ fn timestamp(value: Option<&str>) -> Option<OffsetDateTime> {
     value.and_then(|v| OffsetDateTime::parse(v, &Rfc3339).ok())
 }
 
-/// Lists the digest-addressed manifests of `images` in one pass over the
-/// whole repository — tagged ones included; the caller subtracts those. The REST API pages ten assets at a time, so a large
-/// repository takes a while; progress goes to stderr.
-pub fn digest_manifests(
-    client: &Client,
-    location: &Location,
-    images: &[&str],
-) -> Result<HashMap<String, Vec<Untagged>>> {
+/// Reads the whole repository in one pass: the digest-addressed manifests of
+/// `images` and the size of every blob. The REST API pages ten assets at a
+/// time, so a large repository takes a while; progress goes to stderr.
+pub fn scan(client: &Client, location: &Location, images: &[&str]) -> Result<Scan> {
     let wanted: HashSet<&str> = images.iter().copied().collect();
-    let mut found: HashMap<String, Vec<Untagged>> =
-        images.iter().map(|i| (i.to_string(), Vec::new())).collect();
+    let mut result = Scan {
+        manifests: images.iter().map(|i| (i.to_string(), Vec::new())).collect(),
+        ..Scan::default()
+    };
     let mut token: Option<String> = None;
     let (mut seen, mut report_at) = (0usize, 1000usize);
     loop {
@@ -165,6 +177,11 @@ pub fn digest_manifests(
             .json()?;
         seen += page.items.len();
         for asset in page.items {
+            result.total_bytes += asset.file_size;
+            if let Some(blob) = asset.path.strip_prefix("v2/-/blobs/") {
+                result.blobs.insert(blob.to_string(), asset.file_size);
+                continue;
+            }
             let Some((image, reference)) = asset
                 .path
                 .strip_prefix("v2/")
@@ -177,7 +194,8 @@ pub fn digest_manifests(
             }
             let last_used = timestamp(asset.last_modified.as_deref())
                 .max(timestamp(asset.last_downloaded.as_deref()));
-            found
+            result
+                .manifests
                 .get_mut(image)
                 .expect("wanted images are prefilled")
                 .push(Untagged {
@@ -196,7 +214,48 @@ pub fn digest_manifests(
             None => break,
         }
     }
-    Ok(found)
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+struct HostedRepo {
+    storage: Storage,
+}
+
+#[derive(Deserialize)]
+struct Storage {
+    #[serde(rename = "blobStoreName")]
+    blob_store_name: String,
+}
+
+#[derive(Deserialize)]
+struct BlobStore {
+    name: String,
+    #[serde(rename = "totalSizeInBytes", default)]
+    total_size_in_bytes: u64,
+}
+
+/// Name and size on disk of the repository's blob store. Needs rights most
+/// CI users lack, so callers treat an error as "not shown".
+pub fn blob_store(client: &Client, location: &Location) -> Result<(String, u64)> {
+    let path = format!(
+        "/service/rest/v1/repositories/docker/hosted/{}",
+        location.repository
+    );
+    let repo: HostedRepo = client.get_url(&url(&location.base, &path, &[])?)?.json()?;
+    let stores: Vec<BlobStore> = client
+        .get_url(&url(&location.base, "/service/rest/v1/blobstores", &[])?)?
+        .json()?;
+    stores
+        .into_iter()
+        .find(|s| s.name == repo.storage.blob_store_name)
+        .map(|s| (s.name, s.total_size_in_bytes))
+        .ok_or_else(|| {
+            Error(format!(
+                "blob store {} not listed",
+                repo.storage.blob_store_name
+            ))
+        })
 }
 
 #[cfg(test)]

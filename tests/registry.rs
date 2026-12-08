@@ -423,3 +423,65 @@ fn library_reads_dates_through_an_index() {
     let got = client.created("app", &digest).unwrap().created.unwrap();
     assert_eq!(got.unix_timestamp(), 1_741_064_767);
 }
+
+#[test]
+fn usage_counts_shared_layers_once() {
+    if skip() {
+        return;
+    }
+    let reg = Registry::start(Mode::Open);
+    let config_size = |body: &[u8]| -> u64 {
+        let v: Value = serde_json::from_slice(body).unwrap();
+        v["config"]["size"].as_u64().unwrap()
+    };
+    // The layer of a tag is `layer of <tag>`, so `v1` in both repositories
+    // shares one layer blob across the two namespaces.
+    let (_, web_v1, _) = reg.image("acme.web/app", "v1", Some(&days_ago(60)));
+    let (_, web_v2, _) = reg.image("acme.web/app", "v2", Some(&days_ago(1)));
+    let (_, api_v1, _) = reg.image("acme.api/app", "v1", Some(&days_ago(50)));
+    let layer = |tag: &str| format!("layer of {tag}").len() as u64;
+
+    let out = tagsweep(
+        &[
+            "usage",
+            &reg.host,
+            "--plain-http",
+            "--depth",
+            "2",
+            "--scenario",
+            "keep-last=1",
+            "--json",
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = v["rows"].as_array().unwrap();
+    let row = |kind: &str, ns: &str| {
+        rows.iter()
+            .find(|r| r["kind"] == kind && r["namespace"] == ns)
+            .unwrap_or_else(|| panic!("no row {kind} {ns}: {rows:?}"))
+    };
+
+    let web = row("namespace", "acme.web");
+    assert_eq!(
+        web["bytes"],
+        config_size(&web_v1) + config_size(&web_v2) + layer("v2")
+    );
+    // Deleting web's v1 frees only its config: the layer is still used by api.
+    assert_eq!(web["freed"][0], config_size(&web_v1));
+    assert_eq!(web["tags"], 2);
+    assert_eq!(row("namespace", "acme.api")["bytes"], config_size(&api_v1));
+    assert_eq!(row("shared", "")["bytes"], layer("v1"));
+    assert!(v.get("nexus").is_none());
+
+    // The table renders, as a tree without --depth.
+    let out = tagsweep(&["usage", &reg.host, "--plain-http"], None);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let table = text(&out.stdout);
+    assert!(table.starts_with("NAMESPACE"), "{table}");
+    assert!(
+        table.contains("\n  web/app") || table.contains("\n  web"),
+        "{table}"
+    );
+}

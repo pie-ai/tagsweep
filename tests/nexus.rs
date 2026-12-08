@@ -403,4 +403,56 @@ fn untagged_manifests_on_nexus() {
     );
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no Docker hosted repository `nope`"));
+
+    // usage: a fresh overwrite leaves an untagged manifest, which is counted
+    // but not read — its grace period must not restart.
+    let rebuilt = nx.image_body("app", "2026-11-05T10:00:00Z");
+    let untagged_digest = new_digest.clone();
+    nx.put_manifest("app", "c1", OCI_MANIFEST, &rebuilt);
+    nx.put_manifest("app", "latest", OCI_MANIFEST, &rebuilt);
+    let before = nx.last_downloaded("app", &untagged_digest);
+    let usage = |extra: &[&str]| -> Value {
+        let out = nx.tagsweep(
+            &[
+                &["usage", &nx.registry, "--nexus-url", &nx.rest, "--json"][..],
+                extra,
+            ]
+            .concat(),
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let find = |v: &Value, kind: &str, ns: &str| -> Value {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == kind && r["namespace"] == ns)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let unread = usage(&[]);
+    assert_eq!(nx.last_downloaded("app", &untagged_digest), before);
+    assert_eq!(find(&unread, "namespace", "app")["untagged"], 1);
+    assert_eq!(find(&unread, "namespace", "app")["freed"][0], Value::Null);
+    assert!(find(&unread, "unreferenced", "")["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(unread["nexus"]["repository"], REPO);
+
+    // Within the grace period nothing is freed; after it, the manifest's blobs are.
+    let read = usage(&["--read-untagged"]);
+    assert_eq!(find(&read, "namespace", "app")["freed"][0], 0);
+    let read = usage(&["--read-untagged", "--untagged-older-than", "0s"]);
+    let app_unread = find(&unread, "namespace", "app")["bytes"].as_u64().unwrap();
+    let app_read = find(&read, "namespace", "app")["bytes"].as_u64().unwrap();
+    assert!(app_read > app_unread, "{app_read} <= {app_unread}");
+    assert!(
+        find(&read, "namespace", "app")["freed"][0]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
 }

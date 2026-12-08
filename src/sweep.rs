@@ -13,6 +13,8 @@ pub struct Collected {
     pub tags: Vec<Tag>,
     /// Children of tagged indexes: untagged, but in use.
     pub children: HashSet<String>,
+    /// Blobs of every tagged digest, companions included; only with `blobs`.
+    pub blobs: HashMap<String, Vec<(String, u64)>>,
 }
 
 /// Reads every tag with its digest, and the creation date of every distinct
@@ -25,6 +27,7 @@ pub fn collect(
     repo: &str,
     jobs: usize,
     existing: Option<&HashSet<String>>,
+    blobs: bool,
 ) -> Result<Collected> {
     let names = client.tags(repo)?;
     let digests = par_map(&names, jobs, |name| client.digest(repo, name));
@@ -44,15 +47,32 @@ pub fn collect(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let infos: HashMap<String, _> = image_digests
+    // Sizing needs the companions' blobs too; dating needs only images.
+    let inspected: Vec<String> = if blobs {
+        tagged
+            .iter()
+            .map(|(_, d)| d.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        image_digests.clone()
+    };
+    let mut infos: HashMap<String, _> = inspected
         .iter()
         .cloned()
-        .zip(par_map(&image_digests, jobs, |d| client.created(repo, d)))
+        .zip(par_map(&inspected, jobs, |d| {
+            client.inspect(repo, d, blobs)
+        }))
         .map(|(d, c)| c.map(|c| (d, c)))
         .collect::<Result<_>>()?;
     let children: HashSet<String> = infos
         .values()
         .flat_map(|i| i.children.iter().cloned())
+        .collect();
+    let blob_map: HashMap<String, Vec<(String, u64)>> = infos
+        .iter_mut()
+        .map(|(d, i)| (d.clone(), std::mem::take(&mut i.blobs)))
         .collect();
 
     let known: HashSet<&String> = image_digests.iter().collect();
@@ -93,7 +113,11 @@ pub fn collect(
             Tag { name, digest, kind }
         })
         .collect();
-    Ok(Collected { tags, children })
+    Ok(Collected {
+        tags,
+        children,
+        blobs: if blobs { blob_map } else { HashMap::new() },
+    })
 }
 
 /// Deletes every digest marked for deletion, once each and sequentially.
@@ -116,7 +140,7 @@ pub fn execute(client: &Client, repo: &str, plan: &[Decision]) -> Vec<(String, S
 }
 
 /// Applies `f` to every item on up to `jobs` threads, keeping the order.
-fn par_map<T: Sync, R: Send>(items: &[T], jobs: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn par_map<T: Sync, R: Send>(items: &[T], jobs: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<R>>> = Mutex::new(items.iter().map(|_| None).collect());
     thread::scope(|scope| {

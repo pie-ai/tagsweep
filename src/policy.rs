@@ -16,12 +16,14 @@ use time::OffsetDateTime;
 /// tag would otherwise look ancient and be deleted right after its push.
 const EARLIEST_PLAUSIBLE: i64 = 315_532_800; // 1980-01-01T00:00:00Z
 
+#[derive(Clone)]
 pub struct Tag {
     pub name: String,
     pub digest: String,
     pub kind: Kind,
 }
 
+#[derive(Clone)]
 pub enum Kind {
     /// A regular image tag.
     Image { created: Option<OffsetDateTime> },
@@ -108,6 +110,7 @@ pub struct Decision {
 }
 
 /// An untagged manifest as Nexus reports it.
+#[derive(Clone)]
 pub struct Untagged {
     pub digest: String,
     pub is_index: bool,

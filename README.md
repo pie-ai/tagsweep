@@ -130,6 +130,44 @@ Deleting frees nothing on disk yet. Schedule two Nexus tasks (Administration →
 System → Tasks), e.g. nightly: **Docker – Delete unused manifests and images**,
 then **Admin – Compact blob store** for the blob store of the repository.
 
+## Where does the storage go?
+
+`tagsweep usage` reads a registry and shows, per namespace, how much storage
+it takes and what cleanup would free. It deletes nothing.
+
+```console
+$ tagsweep usage registry.example.org --depth 3
+NAMESPACE               IMAGES  TAGS  UNTAGGED     SIZE  untagged  keep 10  keep 5  keep 1   >90d   >30d
+com.example.vmp             12   480        35   61 GiB         -   38 GiB  47 GiB  58 GiB 22 GiB 41 GiB
+com.example.portal           4    90         2  9.0 GiB         -  4.0 GiB 6.0 GiB 8.0 GiB  1 GiB  3 GiB
+(shared by namespaces)                          4.0 GiB         -      0 B     0 B 1.0 GiB    0 B    0 B
+(not used by any tag)                           3.3 GiB         -        -       -       -      -      -
+total                       16   570        37   77 GiB         -   42 GiB  53 GiB  67 GiB 23 GiB 44 GiB
+```
+
+- A bare host analyses every repository in `/v2/_catalog`; repositories
+  (`host/path`) limit it to those.
+- Names are split at `/` and `.`: `com.example.vmp.app` lies in `com`,
+  `com.example` and `com.example.vmp`. `--depth N` groups at level N; without
+  it a tree with subtotals is shown.
+- **Scenarios** are the columns after SIZE: `untagged`, `keep-last` 10/5/1 and
+  `older-than` 90d/30d by default, or your own with `--scenario
+  'keep-last=5,older-than=30d'` (repeatable). `--protect`, `--min-keep` and
+  `--untagged-older-than` apply to all of them.
+- **Shared layers** count as freed only when no remaining image in the whole
+  registry uses them; layers used by several namespaces are in their own row.
+- **Nexus.** Untagged manifests are counted but not read by default: reading
+  one restarts its `--untagged-older-than` grace period. Their storage then
+  shows only in `(not used by any tag)`, together with orphaned blobs.
+  `--read-untagged` sizes them per namespace, at that price. The last line
+  compares the repository's assets with its blob store on disk (when the
+  user may read blob stores); the difference is other repositories and
+  blobs waiting for *Compact blob store*.
+
+`usage` reads every tagged manifest once (no layer downloads), and on Nexus
+the whole asset list; on a large registry it takes a few minutes. `--json`
+gives bytes.
+
 ## Connection
 
 | Option | |

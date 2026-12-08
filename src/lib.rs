@@ -6,3 +6,4 @@ pub mod policy;
 pub mod registry;
 pub mod report;
 pub mod sweep;
+pub mod usage;
